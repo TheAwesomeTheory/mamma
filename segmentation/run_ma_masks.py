@@ -137,6 +137,11 @@ SAM backends:
                              '(sam2 -> configs/sam2.yaml, sam3/sam3_prompt -> configs/sam3.yaml)')
     parser.add_argument('--skip_collage', action='store_true',
                         help='Skip collage video generation at the end')
+    parser.add_argument('--no-viz', '--no_viz', dest='no_viz', action='store_true',
+                        help='Disable debug-visualization rendering (anchor timelines, '
+                             'per-ID crop sheets, prompt similarity panels, prompt frame '
+                             'overlays + their mp4 exports). Mask outputs are unchanged. '
+                             'Off by default (viz on) for backward compatibility.')
     parser.add_argument('--skip_masked_outputs', action='store_true',
                         help='Skip overlay visualization images and MP4 (saves time/disk)')
 
@@ -228,6 +233,11 @@ SAM backends:
         logger.info(f"Loaded assignment config: {args.cfg}")
 
     # Inject CLI flag into assignment config so the pipeline can read it
+    if args.no_viz:
+        if assignment_config is None:
+            assignment_config = {}
+        assignment_config.setdefault("exports", {})["debug_viz"] = False
+        logger.info("Debug-visualization rendering disabled (--no-viz).")
     if args.skip_masked_outputs:
         if assignment_config is None:
             assignment_config = {}

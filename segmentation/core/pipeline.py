@@ -103,6 +103,11 @@ DEFAULT_ASSIGNMENT_CONFIG = {
         "propagate_reverse": True,
     },
     "exports": {
+        # When False, skip all debug-visualization rendering (anchor timelines,
+        # per-ID crop sheets, prompt similarity panels, prompt frame overlays,
+        # and their mp4 exports). Mask OUTPUTS are unaffected. Default True
+        # preserves legacy behaviour; ma_masks --no-viz sets this False.
+        "debug_viz": True,
         "export_masked_outputs_mp4": True,
         "masked_outputs_fps": 30.0,
         "remove_masked_outputs_images": True,
@@ -675,6 +680,15 @@ class SegmentMultipleFrames:
         else:
             self._log_info(f"Exported '{video_path}' ({written} frames @ {fps:.2f} FPS).")
         return video_path
+
+    def _debug_viz_enabled(self) -> bool:
+        """Whether to render debug-visualization artifacts (default True).
+
+        Controlled by ``exports.debug_viz`` in the assignment config. When
+        False, the pipeline skips all matplotlib overlay/panel rendering and
+        their mp4 exports; mask outputs are unchanged.
+        """
+        return bool(self.assignment_config.get("exports", {}).get("debug_viz", True))
 
     def _get_matching_cfg(self):
         return self.assignment_config.get("matching", {})
@@ -3558,6 +3572,8 @@ class SegmentMultipleFrames:
             self._log_warn(f"Failed to save anchor report '{report_path}': {exc}")
 
     def _save_anchor_visualizations(self, output_path, anchor_matches, n_frames):
+        if not self._debug_viz_enabled():
+            return
         vis_dir = os.path.join(output_path, "anchor_visualizations")
         os.makedirs(vis_dir, exist_ok=True)
 
@@ -3928,15 +3944,19 @@ class SegmentMultipleFrames:
         output_path=None,
         anchor_matches=None,
     ):
+        debug_viz = self._debug_viz_enabled()
         vis_root = os.path.join(output_path, "anchor_visualizations")
         similarity_dir = os.path.join(vis_root, "prompt_similarity_panels")
         overlay_dir = os.path.join(vis_root, "prompt_frame_overlays")
-        os.makedirs(similarity_dir, exist_ok=True)
-        os.makedirs(overlay_dir, exist_ok=True)
-        self._log_info(
-            f"Saving anchor prompt visualizations under '{vis_root}' "
-            f"(similarity panels: '{os.path.basename(similarity_dir)}', overlays: '{os.path.basename(overlay_dir)}')."
-        )
+        if debug_viz:
+            os.makedirs(similarity_dir, exist_ok=True)
+            os.makedirs(overlay_dir, exist_ok=True)
+            self._log_info(
+                f"Saving anchor prompt visualizations under '{vis_root}' "
+                f"(similarity panels: '{os.path.basename(similarity_dir)}', overlays: '{os.path.basename(overlay_dir)}')."
+            )
+        else:
+            self._log_info("debug_viz disabled: skipping anchor prompt visualization rendering.")
         frame_prompt_boxes = {}
 
         # Add one or multiple anchor boxes per object ID before propagation.
@@ -3973,27 +3993,28 @@ class SegmentMultipleFrames:
                         self._log_warn(f"Skipping object ID {ann_obj_id}: no valid detection candidate.")
                     continue
 
-                # plot img_bbx and target_img_bbx
-                plt.figure(figsize=(9, 6))
-                plt.subplot(1, 2, 1)
-                plt.imshow(img_bbx)
-                plt.title(f"{id_label} frame {ann_frame_idx}")
-                plt.axis("off")
-                plt.subplot(1, 2, 2)
-                if target_img_bbx is not None:
-                    plt.imshow(target_img_bbx)
-                    plt.title(f"target object from bag of features")
-                else:
-                    plt.text(0.5, 0.5, "No CLIP gallery match", ha="center", va="center")
-                    plt.title("target object from bag of features")
-                plt.axis("off")
-                plt.savefig(
-                    os.path.join(
-                        similarity_dir,
-                        f"similarity_id_{ann_obj_id:02d}_frame_{ann_frame_idx:04d}_anchor_{anchor_idx:02d}.png",
+                # plot img_bbx and target_img_bbx (debug viz only)
+                if debug_viz:
+                    plt.figure(figsize=(9, 6))
+                    plt.subplot(1, 2, 1)
+                    plt.imshow(img_bbx)
+                    plt.title(f"{id_label} frame {ann_frame_idx}")
+                    plt.axis("off")
+                    plt.subplot(1, 2, 2)
+                    if target_img_bbx is not None:
+                        plt.imshow(target_img_bbx)
+                        plt.title(f"target object from bag of features")
+                    else:
+                        plt.text(0.5, 0.5, "No CLIP gallery match", ha="center", va="center")
+                        plt.title("target object from bag of features")
+                    plt.axis("off")
+                    plt.savefig(
+                        os.path.join(
+                            similarity_dir,
+                            f"similarity_id_{ann_obj_id:02d}_frame_{ann_frame_idx:04d}_anchor_{anchor_idx:02d}.png",
+                        )
                     )
-                )
-                plt.close()
+                    plt.close()
 
                 box = np.array(bbx, dtype=np.float32)
                 self.predictor.add_new_points_or_box(
@@ -4011,30 +4032,35 @@ class SegmentMultipleFrames:
                     }
                 )
 
-                plt.figure(figsize=(9, 6))
-                plt.title(f"frame {ann_frame_idx}")
-                if frames is not None and ann_frame_idx < len(frames):
-                    pil_img = frames.read_pil(ann_frame_idx)
-                else:
-                    frame_path = os.path.join(video_dir, frame_names[ann_frame_idx])
-                    if platform.system() == "Windows":
-                        frame_path = string_path_to_windows(frame_path)
-                    pil_img = Image.open(frame_path).convert("RGB")
-                plt.imshow(pil_img)
-                show_box(
-                    box,
-                    plt.gca(),
-                    color=id_color,
-                    linewidth=2.5,
-                    label=self._id_label(ann_obj_id),
-                )
-                plt.savefig(
-                    os.path.join(
-                        overlay_dir,
-                        f"annotated_frame_{ann_frame_idx:04d}_person_id_{ann_obj_id:02d}_anchor_{anchor_idx:02d}.png",
+                if debug_viz:
+                    plt.figure(figsize=(9, 6))
+                    plt.title(f"frame {ann_frame_idx}")
+                    if frames is not None and ann_frame_idx < len(frames):
+                        pil_img = frames.read_pil(ann_frame_idx)
+                    else:
+                        frame_path = os.path.join(video_dir, frame_names[ann_frame_idx])
+                        if platform.system() == "Windows":
+                            frame_path = string_path_to_windows(frame_path)
+                        pil_img = Image.open(frame_path).convert("RGB")
+                    plt.imshow(pil_img)
+                    show_box(
+                        box,
+                        plt.gca(),
+                        color=id_color,
+                        linewidth=2.5,
+                        label=self._id_label(ann_obj_id),
                     )
-                )
-                plt.close()
+                    plt.savefig(
+                        os.path.join(
+                            overlay_dir,
+                            f"annotated_frame_{ann_frame_idx:04d}_person_id_{ann_obj_id:02d}_anchor_{anchor_idx:02d}.png",
+                        )
+                    )
+                    plt.close()
+
+        # Past this point everything is pure debug-visualization rendering.
+        if not debug_viz:
+            return
 
         # Save one combined overlay per frame containing all prompt boxes for easier QA.
         for frame_idx in sorted(frame_prompt_boxes.keys()):
