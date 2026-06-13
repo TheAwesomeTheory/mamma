@@ -60,6 +60,16 @@ class VideoFrameReader:
         # capture will return (i.e. one past the last decoded frame).
         self._cap = None
         self._cap_pos = -1
+        # Optional in-memory decode cache (F3, SW-343). Off by default so the
+        # streaming callers (ma_2d overlay, etc.) keep their tiny footprint.
+        # When enabled, a decoded frame is memoised by local index so that
+        # multiple consumers of the *same* frame within one camera (e.g. the
+        # SAM JPEG-extraction forward pass and the init-frame YOLO sweep) share
+        # a single decode instead of re-decoding (and back-seeking) the 4K
+        # frames. Cached arrays are byte-identical to a fresh decode; reads
+        # return a copy so a consumer that mutates BGR in place cannot corrupt
+        # the cache.
+        self._decode_cache = None
         logger.info(
             "VideoFrameReader: '%s' frames [%d:%d] (%d of %d frames, %dx%d, %.1f fps)",
             os.path.basename(video_path), self.start, self.end,
@@ -78,6 +88,19 @@ class VideoFrameReader:
             self._cap_pos = 0
         return self._cap
 
+    def enable_decode_cache(self):
+        """Memoise decoded frames in memory (F3, SW-343).
+
+        Idempotent. Once enabled, every :meth:`read_bgr` (and therefore
+        :meth:`read_rgb` / :meth:`read_pil`) for a given local index is decoded
+        at most once; later reads of the same index are served from memory.
+        Intended for the per-camera init phase where the same frames feed
+        several consumers. The cache lives as long as the reader; for a 60f
+        clip at 4K this is ~1.5 GB, which is why it is opt-in.
+        """
+        if self._decode_cache is None:
+            self._decode_cache = {}
+
     def read_bgr(self, local_idx: int) -> np.ndarray:
         """Read frame as BGR numpy array (cv2 convention).
 
@@ -88,6 +111,12 @@ class VideoFrameReader:
 
         if local_idx < 0 or local_idx >= self.n_frames:
             raise IndexError(f"Frame index {local_idx} out of range [0, {self.n_frames})")
+
+        # Decode cache hit: return a copy so callers can't mutate the cached
+        # array. Byte-identical to a fresh decode.
+        if self._decode_cache is not None and local_idx in self._decode_cache:
+            return self._decode_cache[local_idx].copy()
+
         global_idx = self.start + local_idx
         cap = self._ensure_cap()
 
@@ -108,6 +137,8 @@ class VideoFrameReader:
         if not ret:
             raise RuntimeError(f"Failed to read frame {global_idx} from '{self.video_path}'")
         self._cap_pos += 1
+        if self._decode_cache is not None:
+            self._decode_cache[local_idx] = frame.copy()
         return frame
 
     def close(self):
@@ -116,6 +147,10 @@ class VideoFrameReader:
             self._cap.release()
             self._cap = None
             self._cap_pos = -1
+        # Drop any memoised frames so the reader stops pinning ~GBs of RGB.
+        # A subsequent read just re-decodes (still correct).
+        if self._decode_cache is not None:
+            self._decode_cache = {}
 
     def __del__(self):
         try:

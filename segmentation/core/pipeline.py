@@ -359,6 +359,17 @@ class SegmentMultipleFrames:
             cam_data: Optional cam_data dict (for backward compat fallback).
         """
         self._current_frames = frames
+        # F3 (SW-343): share ONE decode of each frame across the per-camera init
+        # consumers. The SAM JPEG-extraction forward pass (in
+        # _resolve_sam_video_source, frame-subset case) and the init-frame YOLO
+        # sweep (init_camera) read the same 4K frames independently, which
+        # otherwise decodes them >=2x (with a back-seek + full re-decode for the
+        # sweep). Memoising decoded frames on the reader lets the sweep reuse
+        # the SAM pass's decode. Cached frames are byte-identical, so the JPEGs
+        # written for SAM and every downstream pixel are unchanged.
+        reader = getattr(frames, "reader", None)
+        if reader is not None and hasattr(reader, "enable_decode_cache"):
+            reader.enable_decode_cache()
         self._current_sam_video_source = self._resolve_sam_video_source(frames, cam_data)
 
     def _read_frame_pil(self, frame_idx=None, file_path=None):

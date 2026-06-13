@@ -123,6 +123,24 @@ def process_data(frame_source, detector, device, model, cfg, out_folder, save_ca
     if os.path.exists(f"{out_folder}/{camera_id}.npz"):
         logger.info(f"skipping {camera_id}: output file already exists")
         return
+
+    # F1 (SW-343): decode each frame ONCE per camera, not once per body.
+    # The body loop is outer and the frame loop inner, so without a cache every
+    # frame was decoded len(people_ids)x (e.g. 2x for two bodies). We cache the
+    # decoded BGR frame keyed by frame index on the first body's pass and reuse
+    # it for the remaining bodies. The cached array is the exact output of the
+    # same decode+cvtColor as before, so per-camera outputs are bit-identical;
+    # only ``img`` is shared (mask/boxes/box_size/box_center stay per-body).
+    _frame_bgr_cache = {}
+
+    def _read_bgr(frame_n):
+        cached = _frame_bgr_cache.get(frame_n)
+        if cached is None:
+            # FrameSource gives RGB; cv2/downstream expects BGR.
+            cached = cv2.cvtColor(frame_source.read_rgb(frame_n), cv2.COLOR_RGB2BGR)
+            _frame_bgr_cache[frame_n] = cached
+        return cached
+
     for body_id in people_ids:
         body_verts = []
         body_vis = []
@@ -130,8 +148,7 @@ def process_data(frame_source, detector, device, model, cfg, out_folder, save_ca
         body_floor_contact = []
         folder_path = f"{out_folder}/{camera_id}/body_{body_id:02d}"
         for frame_n in tqdm.tqdm(range(n_frames)):
-            # FrameSource gives RGB; cv2/downstream expects BGR.
-            img = cv2.cvtColor(frame_source.read_rgb(frame_n), cv2.COLOR_RGB2BGR)
+            img = _read_bgr(frame_n)
             if masks_path is None:
                 det_out = detector(img)
                 det_instances = det_out['instances']
