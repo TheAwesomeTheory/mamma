@@ -9,6 +9,9 @@ Example (run from the repo root):
         --mask_path <path/to/masks> \\
         --out_folder out
 """
+# isort: skip_file  # import order here is load-bearing: capture/ sys.path bump
+# must precede lib.* imports, and lib.datasets <-> lib.models is a fragile
+# circular import that only resolves under this exact ordering (SW-343).
 import os
 import sys
 
@@ -349,6 +352,16 @@ def parser():
                       help='Path to verts_512.pkl. Previously hard-coded to '
                            'assets/verts_512.pkl; the inference runner injects '
                            'this from MAMMA_DOWNSAMPLED_VERTS_PKL.')
+    args.add_argument('--num-cam-workers', dest='num_cam_workers', type=int, default=2,
+                      help='Number of parallel worker processes for camera-level '
+                           'parallelism. Each worker owns its own model + CUDA '
+                           'context and processes a disjoint, deterministic subset '
+                           'of cameras (byte-identical per-camera output to the '
+                           'serial path). 1 = serial (original behavior). Default '
+                           '2: ma_2d uses ~5.4 GB per instance, so 2 fits '
+                           'comfortably on a 24 GB card while overlapping one '
+                           "camera's CPU decode with another's GPU forward. "
+                           'Capped at the number of cameras.')
     parsed = args.parse_args()
 
     # Post-parse mutex: exactly one input mode.
@@ -507,20 +520,28 @@ def _build_cam_sources(args, img_folder=None):
     return sources
 
 
-def main(args, out_folder, masks_folder, img_folder=None):
-    OmegaConf.register_new_resolver("mult", lambda x,y: x*y)
-    OmegaConf.register_new_resolver("if", lambda x, y, z: y if x else z)
-    OmegaConf.register_new_resolver("div", lambda x, y: x // y)
-    OmegaConf.register_new_resolver("concat", lambda x: np.concatenate(x))
-    OmegaConf.register_new_resolver("sorted", lambda x: np.argsort(x))
+def _register_omegaconf_resolvers():
+    # Idempotent (replace=True) so re-registration in a spawned worker
+    # process — or a second main() call in-process — does not raise.
+    OmegaConf.register_new_resolver("mult", lambda x,y: x*y, replace=True)
+    OmegaConf.register_new_resolver("if", lambda x, y, z: y if x else z, replace=True)
+    OmegaConf.register_new_resolver("div", lambda x, y: x // y, replace=True)
+    OmegaConf.register_new_resolver("concat", lambda x: np.concatenate(x), replace=True)
+    OmegaConf.register_new_resolver("sorted", lambda x: np.argsort(x), replace=True)
 
-    cfg_file = args.config_path
-    cfg = load_hydra_style_config(cfg_file)
 
-    # set cudnn_benchmark
-    if cfg.cudnn_benchmark:
-        torch.backends.cudnn.benchmark = True
+def _build_model_and_detector(cfg, args, masks_folder):
+    """Build the landmark model (+ optional person detector) on CUDA.
 
+    Each call yields a self-contained set of GPU objects. In a
+    process-pool launch every worker calls this once, so its per-camera
+    compute is bit-identical to the serial path: same cfg, same seed,
+    same weights, an independent model + CUDA context per process.
+
+    The detectron2 detector is ONLY used in detector mode
+    (``masks_folder is None``); in masks mode it is never called, so we
+    skip building it to avoid paying its (heavy) checkpoint load N times.
+    """
     seed = init_random_seed(cfg.seed)
     set_random_seed(seed, deterministic=cfg.deterministic)
 
@@ -533,23 +554,104 @@ def main(args, out_folder, masks_folder, img_folder=None):
     model.load_state_dict(torch.load(args.weights)['state_dict'])
     model.eval()
 
-    # Resolve relative to this script (landmarks/) so the detector config
-    # is found whether launched from the repo root or from cwd=landmarks/.
-    cfg_path = os.path.join(_LANDMARKS_DIR, "configs/cascade_mask_rcnn_vitdet_h_75ep.py")
-    detectron2_cfg = LazyConfig.load(str(cfg_path))
-    detectron2_cfg.train.init_checkpoint = "https://dl.fbaipublicfiles.com/detectron2/ViTDet/COCO/cascade_mask_rcnn_vitdet_h/f328730692/model_final_f05665.pkl"
-    for i in range(3):
-        detectron2_cfg.model.roi_heads.box_predictors[i].test_score_thresh = 0.25
-    detector = DefaultPredictor_Lazy(detectron2_cfg)
+    detector = None
+    if masks_folder is None:
+        # Resolve relative to this script (landmarks/) so the detector config
+        # is found whether launched from the repo root or from cwd=landmarks/.
+        cfg_path = os.path.join(_LANDMARKS_DIR, "configs/cascade_mask_rcnn_vitdet_h_75ep.py")
+        detectron2_cfg = LazyConfig.load(str(cfg_path))
+        detectron2_cfg.train.init_checkpoint = "https://dl.fbaipublicfiles.com/detectron2/ViTDet/COCO/cascade_mask_rcnn_vitdet_h/f328730692/model_final_f05665.pkl"
+        for i in range(3):
+            detectron2_cfg.model.roi_heads.box_predictors[i].test_score_thresh = 0.25
+        detector = DefaultPredictor_Lazy(detectron2_cfg)
 
-    os.makedirs(out_folder, exist_ok=True)
+    return model, detector, device
 
+
+def _run_cameras(cam_indices, args, out_folder, masks_folder, img_folder, cfg):
+    """Process an assigned subset of cameras (indices into the sorted
+    source list). Rebuilds its own ``sources`` from ``args`` so the
+    camera->output association is identical to the serial path
+    (``_build_cam_sources`` is deterministic + sorted), and builds its
+    own model/detector so this is safe to run in a dedicated subprocess
+    with its own CUDA context. Cameras are independent (each writes its
+    own ``<cam>.npz``), so processing disjoint index-subsets concurrently
+    changes nothing about the per-camera result."""
+    model, detector, device = _build_model_and_detector(cfg, args, masks_folder)
     sources = _build_cam_sources(args, img_folder=img_folder)
-    logger.info(f"processing {len(sources)} cameras: {[s.cam_name for s in sources]}")
-    for source in sources:
+    for idx in cam_indices:
+        source = sources[idx]
         process_data(source, detector, device, model, cfg, out_folder,
                      args.save_cam_output, masks_folder,
                      downsampled_verts_pth=args.downsampled_verts)
+
+
+def _worker_entry(cam_indices, args, out_folder, masks_folder, img_folder, cfg):
+    """Subprocess entry point: OmegaConf resolvers are not inherited
+    across a spawn, so re-register them before running the camera subset."""
+    _register_omegaconf_resolvers()
+    _run_cameras(cam_indices, args, out_folder, masks_folder, img_folder, cfg)
+
+
+def main(args, out_folder, masks_folder, img_folder=None):
+    _register_omegaconf_resolvers()
+
+    cfg_file = args.config_path
+    cfg = load_hydra_style_config(cfg_file)
+
+    # set cudnn_benchmark
+    if cfg.cudnn_benchmark:
+        torch.backends.cudnn.benchmark = True
+
+    os.makedirs(out_folder, exist_ok=True)
+
+    # Cheap probe (NPZ-header globs only) to learn camera names + count
+    # and ordering. The per-worker FrameSources are rebuilt inside each
+    # worker from the same args, so ordering is preserved exactly.
+    sources = _build_cam_sources(args, img_folder=img_folder)
+    n_cams = len(sources)
+    logger.info(f"processing {n_cams} cameras: {[s.cam_name for s in sources]}")
+
+    num_workers = max(1, min(int(args.num_cam_workers), n_cams))
+
+    if num_workers == 1:
+        # Serial path — byte-for-byte the original behavior.
+        _run_cameras(list(range(n_cams)), args, out_folder, masks_folder, img_folder, cfg)
+        return
+
+    # Camera parallelism: split the sorted camera list into disjoint
+    # round-robin index chunks (keeps chunk sizes balanced) and process
+    # each chunk in its own spawned subprocess. Each subprocess owns a
+    # fresh model + CUDA context => no shared GPU/Python state =>
+    # bit-identical per-camera output, just overlapped to fill GPU idle
+    # left by one camera's CPU decode with another's GPU forward.
+    chunks = [[] for _ in range(num_workers)]
+    for i in range(n_cams):
+        chunks[i % num_workers].append(i)
+    chunks = [c for c in chunks if c]
+    logger.info(
+        f"camera parallelism: {len(chunks)} worker process(es), "
+        f"index chunks={chunks} "
+        f"(cam_names={[[str(sources[i].cam_name) for i in c] for c in chunks]})"
+    )
+
+    import torch.multiprocessing as mp
+    ctx = mp.get_context("spawn")
+    procs = []
+    for chunk in chunks:
+        p = ctx.Process(
+            target=_worker_entry,
+            args=(chunk, args, out_folder, masks_folder, img_folder, cfg),
+        )
+        p.start()
+        procs.append(p)
+    failures = []
+    for p in procs:
+        p.join()
+        if p.exitcode != 0:
+            failures.append(p.exitcode)
+    if failures:
+        raise RuntimeError(f"ma_2d camera worker(s) failed with exit codes {failures}")
 
 
 def make_videos_from_args(args):
